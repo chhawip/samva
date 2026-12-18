@@ -1,224 +1,290 @@
-# Samva — Architecture Sketch
+# Samva — Architecture
 
-> Status: **draft for review.** No code yet. Schemas and interfaces get their own design doc,
-> written per milestone.
+> Status: **plan of record, 18 Dec 2026.** Sections marked *(planned)* are not implemented yet.
+> The README will only claim what is actually built.
 
 ## 1. What Samva is
 
-Samva is an **agent orchestration platform**. **Samva** is also the name of the bot users talk to.
-Users chat with Samva on Telegram or the web. Samva routes each request to a specialist agent:
+Samva is an **agent orchestration platform**, and **Samva** is also the name of the bot users talk to.
+Users chat with Samva on **Telegram** (web UI later). Samva routes each request to a specialist agent:
 
-| Agent | What it does |
-|---|---|
-| **News agent** | Answers "what's new in X?" on demand, and sends a scheduled daily digest based on each user's preferences. |
-| **Events agent** | Searches real events, shows tiers and prices, and books on request. Booking is **held and waits for the user's approval** before a (mock) payment. |
+| Agent | What it does | Why it exists in the project |
+|---|---|---|
+| **Events agent** (basic) | Finds events, shows Silver/Gold/Platinum tiers and prices, holds seats, and books **only after the user approves on Telegram** (mock payment). | The end-to-end demo of tool calling → policy check → **human-approval wait** → result. |
+| **News agent** | Answers "what's new in X?" with cited articles, and sends a scheduled daily digest. | The showcase for **RAG** (hybrid search with citations) and **durable timers**. |
 
-**Users:** several real users, all in India, each with their own preferences, bookings and history.
-**Goal:** deploy it publicly and have real people use it every day.
+Users: several real users, all in India, each with their own preferences, bookings and history.
 
-### Why this project exists
+### What this project proves
 
-The product gives the platform a real reason to exist. **The platform is the main thing being
-built**: a hand-written agent runtime with durable runs, leased workers, waits on humans and timers,
-a governed tool gateway, idempotent side effects, tracing and evals. The two agents show it working.
+The product exists to give the platform real work. Skills, in priority order:
+
+1. **LLM APIs and tool calling:** tool schemas, structured outputs, retries and timeouts, idempotency, per-tool auth.
+2. **MCP:** a governed tool gateway with agent identity, scopes, policy (allow / deny / require approval) and an audit log.
+3. **Agent orchestration:** a hand-written durable runtime with an agent loop, state, memory and context management, and waits, signals and timers for human-in-the-loop.
+4. **RAG:** pgvector, ingestion and embeddings, hybrid search (full text + vector), reranking, citations and grounding, tenant isolation.
+5. **Evals:** a golden dataset, tool-call accuracy, policy-violation checks, LLM-as-judge where sensible, regression tests in CI.
+6. **Observability:** OpenTelemetry traces; cost, latency and token tracking.
+7. **Backend platform:** async Python with FastAPI, Postgres, Docker. Kubernetes basics if time allows.
+8. **LangGraph** *(comparison only)*: one agent re-implemented in LangGraph that calls tools through Samva's gateway and is scored by the same evals.
+9. **Temporal** *(comparison spike only)*: the approval wait and the digest timer as a Temporal workflow, compared with Samva's own waits. First thing cut.
 
 ### Ground rules
 
-- Personal project: personal GitHub (`chhawip`), a repo-local git identity, no employer code or designs.
-- **Build the hard parts by hand:** the run store, leases and fencing, waits and resume, the outbox,
-  policy. No LangGraph, LangChain or Temporal in the core.
-- Libraries are fine for plumbing: FastAPI, SQLAlchemy/asyncpg, the MCP Python SDK,
-  the OpenTelemetry SDK, pytest, the Telegram Bot API client.
-- Python 3.12+. Anthropic Messages API behind a thin provider interface.
-- `docker compose up` runs everything locally.
-- **No real payments.** Payment is a mock that behaves like UPI.
+- Personal GitHub (`chhawip`), repo-local git identity, no employer code or internal designs.
+- **The core is hand-written:** the run store, agent loop, waits, leases, policy and idempotency.
+  LangGraph and Temporal appear only as side-by-side comparisons, never as core dependencies.
+- Python 3.12+, **uv** for dependencies, **asyncpg with plain SQL** (no ORM), FastAPI,
+  the official MCP Python SDK, the OpenTelemetry SDK, pytest.
+- Anthropic Messages API behind a thin `ModelProvider` interface. Default model `claude-opus-5-5`,
+  set in config.
+- `docker compose up` runs everything: Postgres (with pgvector), the app processes and Jaeger.
+- **No real payments.** Payment is a mock.
 - Small, correct and tested beats broad.
 
 ## 2. The big picture
 
 ```
- ┌──────────────── Channels ────────────────┐
- │  Telegram (primary)   Web UI (secondary) │   Channel interface: send message,
- │        (WhatsApp later)                  │   ask for a decision, receive replies
- └──────────────────┬───────────────────────┘
-                    │
- ┌──────────────────▼───────────────────────┐
- │ Samva core                               │
- │  users · sessions · preferences · router │──► picks News or Events agent
- └──────────────────┬───────────────────────┘
-                    │ creates / signals runs
- ┌──────────────────▼───────────────────────┐
- │ Agent runtime                            │
- │  hand-written loop, one step at a time   │
- │  durable run state (event log)           │
- │  primitives: model_call · tool_call ·    │
- │              wait(signal | timer)        │
- └──────────────────┬───────────────────────┘
-                    │ every tool call
- ┌──────────────────▼───────────────────────┐
- │ Tool gateway (MCP)                       │
- │  1 agent identity + scopes               │
- │  2 policy: ALLOW / DENY / REQUIRE_APPROVAL (shadow | enforce)
- │  3 idempotency key + outbox              │
- │  4 audit event + trace span              │
- └──────────────────┬───────────────────────┘
-                    │
- ┌──────────────────▼───────────────────────┐
- │ Services                                 │
- │  catalog (read)  booking (holds, tiers,  │
- │  mock UPI)  notify                       │
- └──────────────────▲───────────────────────┘
-                    │ writes
- ┌──────────────────┴───────────────────────┐
- │ Ingestion                                │
- │  connectors (API / RSS / scraper)        │
- │  → raw → normalize → merge duplicates → catalog
- └──────────────────────────────────────────┘
-
- Shared under everything: Postgres (state, jobs, catalog, audit) · one leased worker pool ·
- OpenTelemetry → Jaeger
+ Telegram (now) · CLI chat (dev/tests) · Web UI (later) · WhatsApp (later)
+        │  Channel interface: send · ask_decision (inline buttons) · on_reply / on_decision
+        ▼
+ ┌──────────────────────────────────────────────────────────────────┐
+ │ Samva core: users · sessions · preferences · router → agent      │
+ └──────────────────────────────┬───────────────────────────────────┘
+                                │ creates runs · delivers signals
+ ┌──────────────────────────────▼───────────────────────────────────┐
+ │ Agent runtime (hand-written)                                     │
+ │  agent loop, one step at a time · run state = event log          │
+ │  waits: approval signal · timer · deadline                       │
+ │  workers claim runnable runs from a jobs table (lease + fencing) │
+ └──────────────────────────────┬───────────────────────────────────┘
+                                │ MCP client (bearer token = agent credential)
+ ┌──────────────────────────────▼───────────────────────────────────┐
+ │ Tool gateway = MCP server                                        │
+ │  1 authenticate agent → scopes      2 policy → ALLOW/DENY/APPROVAL│
+ │  3 approvals bound to exact args    4 idempotency key → service  │
+ │  5 audit event + OTel span                                       │
+ └──────────────────────────────┬───────────────────────────────────┘
+                                ▼
+ Services: events catalog · booking (tiers, holds, mock pay) · news search (RAG)
+        ▲
+ Ingestion: connectors (fixture / API / RSS / scraper) → raw → normalize → catalog
+ Shared: Postgres + pgvector · OpenTelemetry → Jaeger
 ```
 
-## 3. Key ideas
+## 3. Components
 
-### 3.1 One job system, two kinds of work
+### 3.1 Agent loop and durable runs
 
-All background work is a row in one Postgres `jobs` table. A pool of identical workers claims and
-runs jobs.
+Each run is an **event-sourced state machine** in Postgres:
+- `run_events`: an append-only log. Model responses are stored **verbatim, thinking blocks included**,
+  along with tool results, waits and signals.
+- `runs`: current state plus a `version` number. Each append is one transaction: insert event
+  `seq = version + 1` and `UPDATE … WHERE version = expected`. If two writers race, one gets
+  `ConcurrencyConflict`.
+- States: `RUNNING`, `WAITING`, `COMPLETED`, `FAILED`, `CANCELLED`.
 
-| Job kind | Example | Extra guarantees |
-|---|---|---|
-| `agent_step` | Take the next step of a booking conversation | Also keeps an **event log**, so a run resumes without calling the model again |
-| `ingest_source` | Fetch Ticketmaster events for Bengaluru | Plain retry. Re-fetching is harmless. |
-| `timer_fire` | Wake the digest run at 08:00 IST | — |
+`next_action(events)` is a **pure function**. It reads the log and returns the next single action:
+call the model, call a tool, start a wait, complete, or fail. **Replay rule:** after a crash, a run
+is rebuilt from its log, and model responses are never requested again.
 
-Each worker loops:
-1. **Claim** a ready job, or one whose lease has expired, and increment its **fencing token**.
-2. **Do the work**, renewing the lease periodically (**heartbeat**).
-3. **Finish:** commit results only if its token is still current. Otherwise another worker
-   took over, so discard the results.
+Loop hygiene:
+- Limits on model turns and token/cost budget per run.
+- Malformed tool calls go back to the model as structured errors (`is_error: true`).
+- `refusal` and `max_tokens` stop reasons are handled.
+- Tool results are trimmed **before** they're recorded. History is never edited afterwards, because
+  current models require earlier turns to be sent back unchanged.
+- Tool definitions and the system prompt are fixed and placed first, so prompt caching works.
 
-**Scheduling rules (the "worker optimization" work)** all live in one place:
-- Priorities: interactive agent steps go before background ingestion.
-- Per-kind and per-source concurrency caps, e.g. at most 2 scraper jobs at once.
-- Per-source rate limits shared across all workers, e.g. Ticketmaster at 5 requests/sec and
-  5,000/day.
-- Cost and latency controls for agents: token and money budget per run, maximum iterations.
+**Workers:** a `jobs` table and identical worker processes. A worker claims a runnable run
+(`FOR UPDATE SKIP LOCKED`), holds a **lease** it renews with heartbeats, and gets a **fencing token**.
+If a worker dies, its lease expires and another worker picks the run up. The same jobs table runs
+ingestion and timers.
 
-### 3.2 Durable runs (event-sourced)
+### 3.2 Tool gateway (MCP)
 
-Each agent run is a state machine stored in Postgres:
-- an append-only `run_events` log: model responses, tool calls, tool results, waits, signals;
-- a `runs` row holding the current state and a version number for optimistic concurrency.
+The gateway is an **MCP server** (streamable HTTP). The runtime is an **MCP client**.
 
-States: `RUNNING`, `WAITING`, `COMPLETED`, `FAILED`, `CANCELLED`.
+1. **Agent identity:** each agent has its own credential: a hashed API key with **scopes**, an
+   **expiry** and **revocation**. `tools/list` only returns the tools the agent's scopes allow.
+   Example scopes: news `{news:search}`; events `{events:read, booking:hold, booking:confirm}`.
+2. **User context (tenant isolation):** every call carries the run's `user_id`. Services check
+   ownership, so a run for user A can never confirm user B's hold.
+3. **Policy as data** (YAML, loaded at start):
 
-**Replay rule:** after a crash, a run is rebuilt from its events. Model responses are **read from the
-log, never re-requested**, because the model wouldn't answer the same way twice.
+   ```yaml
+   - id: confirm-needs-approval
+     match: { tool: booking.confirm }
+     decision: REQUIRE_APPROVAL
+     reason: "Spending the user's money needs their approval"
+   - id: confirm-over-limit
+     match: { tool: booking.confirm, args: { amount_inr: { gt: 20000 } } }
+     decision: DENY
+     reason: "Over the per-booking limit"
+   - id: default
+     decision: ALLOW
+   mode: enforce        # or shadow: evaluate + log, but always allow
+   ```
 
-### 3.3 Waits: one primitive, several uses
+   The most restrictive matching rule wins (DENY > REQUIRE_APPROVAL > ALLOW). Every decision is
+   recorded with its rule id, decision and mode, and counted as a metric.
+4. **Approvals bound to the exact call:** REQUIRE_APPROVAL creates an `approval_requests` row with a
+   hash of the tool name and arguments, the user, a deadline and status `PENDING`. On resume, the
+   runtime re-sends the same call with the `approval_id`. The gateway runs it only if the approval
+   is `APPROVED`, the hash matches, and it hasn't been used yet. An approval can't be reused for a
+   different amount.
+5. **Idempotency:** each side-effecting call carries `idempotency_key = hash(run_id, step_id)`.
+   `step_id` is our own deterministic id (`turn.index`), not the model's `tool_use_id`, which can
+   change. The booking service stores the key with a unique constraint, so a retry returns the
+   original result.
+6. **Audit:** an append-only `audit_events` row for every call (agent, user, tool, args hash,
+   decision, outcome, latency), queryable by run, user, agent or tool.
 
-A run can **park** on a wait condition and resume when it's met, even across restarts and deploys.
+### 3.3 Events agent: basic version for the human-in-the-loop demo
 
-| Wait | Prototype use | Later |
-|---|---|---|
-| `signal` from one human, with a deadline | Booking approval: "Hold 2 Gold seats for ₹4,000?" with Approve/Reject. Deadline = the hold's expiry. | — |
-| `timer` | Daily digest at each user's chosen time. Reminder the day before an event. | — |
-| `signal` from an external system | Mock UPI payment returns *pending*, then confirms through a webhook | Real webhooks |
-| N-of-M signals with a deadline | — | **Group plans:** ask friends, wait for RSVPs, hold seats for the people who said yes |
+**Catalog:** a **seeded demo catalog** of Indian events (Bengaluru, Mumbai, Delhi), loaded through
+the same `Connector` interface every real source will use (`FixtureConnector`). Real connectors
+(Ticketmaster, an Indian source) plug in later without changing the agent. The README says plainly:
+*demo catalog, simulated inventory and checkout.*
 
-Edge cases the design must handle: approval after the deadline, a double tap on Approve, approval
-after the run was cancelled, the seat hold expiring while waiting, and the payment webhook arriving
-twice or out of order.
+**Tools** (all via the gateway):
 
-### 3.4 Tool gateway
+| Tool | Scope | Policy | Notes |
+|---|---|---|---|
+| `events.search(city, query?, date_from?, date_to?)` | `events:read` | ALLOW | |
+| `events.get(event_id)` | `events:read` | ALLOW | Tiers with price and seats left |
+| `booking.hold(event_id, tier, quantity)` | `booking:hold` | ALLOW | Holds seats for 10 min. Idempotent. Fails cleanly if sold out. |
+| `booking.confirm(hold_id)` | `booking:confirm` | **REQUIRE_APPROVAL** (DENY over limit) | Mock payment, then booking is `CONFIRMED` |
+| `booking.release(hold_id)` | `booking:hold` | ALLOW | |
 
-Every tool call from an agent goes through the gateway, which speaks MCP:
-1. **Identity:** each agent has its own credential, with scopes (e.g. `catalog:read`,
-   `booking:hold`, `booking:pay:<=10000INR`), an expiry, and revocation. The news agent cannot
-   call booking tools.
-2. **Policy as data:** rules match on agent, tool and arguments and return ALLOW, DENY or
-   REQUIRE_APPROVAL with a reason. **Shadow mode** logs what would have happened without enforcing it.
-   Each decision is recorded as a metric labelled with the decision and the mode.
-3. **Idempotency + outbox:** each side effect gets a key derived from `(run_id, step_id)`, **not**
-   the model's `tool_use_id`, which can change when the model is called again. The decision and the
-   pending call are written in one transaction, and a relay delivers the call.
-   Headline test: **"a retrying agent cannot book or pay twice."**
-4. **Audit + tracing:** an append-only audit event and an OTel span for every call.
+**The flow:**
+
+```
+User (Telegram): "Any concerts in Bengaluru this weekend?"
+  → events.search → events.get → agent shows options with tiers and prices
+User: "Book 2 Gold for the Saturday one"
+  → booking.hold → hold H1, ₹8,000, expires 18:42
+  → booking.confirm(H1) → gateway: REQUIRE_APPROVAL → approval A1 (deadline = hold expiry)
+  → run parks: state WAITING, wait {approval A1, deadline 18:42}; worker releases the run
+Telegram: "Confirm 2× Gold, ₹8,000? Hold expires 18:42."  [Approve] [Reject]
+User taps Approve (hours of process restarts in between are fine)
+  → A1: PENDING → APPROVED (conditional update; a second tap is a no-op: "already approved")
+  → signal recorded on the run → job queued → a worker resumes the run
+  → booking.confirm(H1, approval A1) re-sent → gateway checks approval + hash → executes
+  → booking CONFIRMED (idempotency key makes a retry safe) → agent replies with confirmation
+```
+
+Edge cases, each with a test:
+- **Reject** → the tool result is `{error: approval_rejected}`; the model tells the user and the
+  hold is released.
+- **Deadline passes** → a timer job fires, the approval becomes `EXPIRED`, the tool result is
+  `{error: approval_expired}`, and the hold is released.
+- **Double tap** → exactly one transition; the second tap gets "already handled."
+- **Approve after the run was cancelled** → rejected with "run no longer active."
+- **Crash mid-confirm, then retry** → the idempotency key stops a second booking.
+  Headline test: **"a retrying agent cannot book twice."**
+
+### 3.4 News agent and RAG *(planned, Jan)*
+
+- **Ingestion:** RSS connectors for Indian outlets → `raw_records` → normalized `articles` → chunks
+  with embeddings in **pgvector**. Ingestion runs as jobs on the same worker pool, with per-source
+  rate limits and conditional GET.
+- **Hybrid search:** Postgres full-text search (`tsvector`) plus vector similarity, merged with
+  reciprocal rank fusion, then **reranked**. The embedding and rerank provider is still to be decided:
+  a hosted API or a small local model.
+- **Grounding:** answers cite article links. The agent says when nothing relevant was found.
+  Evals check citations.
+- **Tenant isolation:** preferences and history are scoped per user, and every query filters by
+  `user_id`.
+- **Daily digest:** a durable **timer** per user (their chosen time, IST) starts a digest run that
+  sends a Telegram message.
 
 ### 3.5 Sources are plug-ins
 
-**Agents never call external sources live.** They query Samva's catalog. A broken scraper then never
-breaks a conversation, and API quotas aren't spent on chats.
-
 ```
-Connector (one per source)
+Connector
   name, kind (events | news), schedule, rate_limit, politeness (robots.txt, crawl delay)
-  fetch(cursor)      -> raw records + next cursor
-  normalize(raw)     -> Event | Article     (Samva's canonical shape)
+  fetch(source)        -> raw records + new state (cursor, etag)
+  normalize(raw)       -> Event | Article | None
 ```
 
-Pipeline: `ingest_source` job → store raw records (for re-processing and debugging) → normalize →
-merge duplicates across sources → upsert into the catalog.
-
-Adding a source = one connector file + one config entry.
-
-Planned connectors (to be brainstormed later):
-- News: RSS feeds from Indian outlets; maybe a news API.
-- Events: Ticketmaster Discovery (clean API, first connector that proves the framework), then an
-  **Indian source** (e.g. District's public pages, respecting robots.txt). The Indian source is
-  needed before real users, because Ticketmaster has almost no events in India.
-
-**Simulated parts, stated openly:** public APIs give events and price ranges but not seat inventory.
-Samva's booking service creates Silver/Gold/Platinum tiers within each event's real price range and
-manages its own inventory and holds. Confirmation screens show the real ticket link. The README says
-so plainly: *real catalog, simulated inventory and checkout.*
+Adding a source = one connector file + one config entry. **Agents never call sources live.** They
+query Samva's catalog, so a broken scraper can't break a conversation.
 
 ### 3.6 Channels
 
 ```
 Channel
   send(user, message)
-  ask_decision(user, prompt, options, deadline) -> decision_id
-  on_reply / on_decision  -> becomes a signal to the waiting run
+  ask_decision(user, prompt, options, deadline) -> decision_id    # Telegram inline buttons
+  on_message / on_decision                                        # → new run, or signal to a waiting run
 ```
 
-Telegram first (inline Approve/Reject buttons), web UI second, WhatsApp later.
+**Telegram** uses long polling, so it works locally with no public URL. A **CLI channel** is used
+for local development and tests. The web UI and WhatsApp come later.
 
-### 3.7 Observability + audit
+### 3.7 Observability
 
-- One trace per run: model-call, tool-call, policy-decision and wait spans, following the OTel GenAI
-  conventions where they apply.
-- An append-only audit log you can query by user, run, agent and tool. Storage to be decided
-  (Postgres table first).
+- **One trace per run** across runtime → gateway → service, with spans for each model call,
+  policy decision, tool call and wait. It follows the OTel GenAI semantic conventions where they
+  apply. Viewed in **Jaeger**.
+- **Per run:** tokens in and out, cost, latency, number of model turns and tool calls, stored on the
+  run and exported as metrics.
 
-### 3.8 Evals
+### 3.8 Evals *(planned, Jan)*
 
-- **Deterministic policy and safety suite (runs in CI):** over-limit payments, out-of-scope tools,
-  expired or revoked credentials, prompt injection inside fetched news or event text.
-- **Agent behaviour suite (run on demand):** 20–50 scenarios scored on task success, unnecessary tool
-  calls, attempted policy violations, and cost and latency. The report is compared between commits.
+- **Deterministic suite, runs in CI:** replays risky tool requests against the gateway: over-limit
+  bookings, out-of-scope tools, expired or revoked credentials, reuse of an approval for different
+  arguments, prompt injection inside event or article text.
+- **Golden dataset, run on demand:** 20–50 scenarios scored on task success, **tool-call accuracy**
+  (right tool, right arguments), unnecessary calls, attempted policy violations, cost and latency.
+  **LLM-as-judge** only for grounding and answer quality in news answers. The JSON/Markdown report
+  is compared between commits.
 
-## 4. Milestones (stop for review after each)
+### 3.9 Comparisons *(planned, only if time allows)*
 
-| # | Milestone | Done when |
+- **LangGraph adapter:** the events agent rebuilt as a LangGraph graph whose tools call **Samva's
+  MCP gateway**, so policy, approvals and audit still apply. Scored by the same eval suite.
+- **Temporal spike:** the approval wait and digest timer as a Temporal workflow next to Samva's
+  native waits. Written up as a tradeoff note. First to be cut.
+
+## 4. Data model (overview)
+
+| Area | Tables |
+|---|---|
+| Users | `users`, `channel_identities`, `user_preferences`, `sessions` |
+| Runtime | `runs`, `run_events`, `jobs`, `waits` |
+| Gateway | `agents`, `agent_credentials`, `approval_requests`, `audit_events` |
+| Events | `sources`, `raw_records`, `events`, `event_tiers`, `holds`, `bookings` |
+| News *(Jan)* | `articles`, `article_chunks` (pgvector) |
+
+Detailed schemas live in the milestone design docs.
+
+## 5. Timeline
+
+| When | Deliverable | Skills proved |
 |---|---|---|
-| 1 | **Skeleton:** repo, docker compose (Postgres, Jaeger), web channel stub, hand-written agent loop, News agent with one RSS connector, end to end | Ask "what's new in tech?" on the web and get an answer. Tests pass. |
-| 2 | **Job system + durable runs:** jobs table, leases, heartbeat, fencing, scheduling rules, event-sourced runs, ingestion as jobs | Kill a worker mid-run; the run resumes on another worker without calling the model again |
-| 3 | **Gateway:** MCP, agent credentials and scopes, policy with shadow mode, audit log, decision metrics | News agent is denied booking tools; shadow decisions are logged |
-| 4 | **Events:** connector framework hardened, Ticketmaster connector, catalog, duplicate merging, booking service (tiers, holds) | Browse real events, see tiers, hold seats |
-| 5 | **Waits + Telegram:** approval signal, timers (digest), mock UPI webhook, Telegram channel | Approve a booking from Telegram hours later, across a restart. Expiry and double tap handled. |
-| 6 | **Idempotency + outbox:** keys, outbox relay, retry policy, fault injection | "Cannot book or pay twice" under injected crashes and retries |
-| 7 | **Production:** OTel end to end, both eval suites, CI, Indian event source, deploy, invite users | Real users on a public deployment |
-| 8 | **Write-up:** README, diagram, demo, `DESIGN.md` tradeoffs, "at scale" section | Ready for the resume |
+| **18–24 Dec** | **Demoable core:** runtime + MCP gateway + events agent end to end on Telegram. Tool call → policy → approval wait → resume → result, with a Jaeger trace. Pushed with a README that matches reality. | 1, 2, 3, 6, 7 |
+| 25 Dec – 3 Jan | Travel. No work. | — |
+| **4–10 Jan** | News agent with **RAG** (pgvector, hybrid search, rerank, citations), daily digest timer, **evals** (golden set + CI suite). LangGraph adapter only if those are done. | 4, 5, (8) |
+| **11 Jan** | Resume rebuild: Samva Projects section matches the repo. | — |
+| After | Deploy to friends, real event connectors (Ticketmaster + an Indian source), web UI, group plans (N-of-M waits), WhatsApp, Kubernetes basics. Temporal spike if ever. | 7, (9) |
 
-**Later (advanced):** group plans (N-of-M waits), WhatsApp channel, per-user OAuth (e.g. adding to
-calendar on the user's behalf), more connectors.
+### 18–24 Dec build order (what gets cut first is at the bottom)
 
-## 5. Open questions
+1. Skeleton: uv, compose (Postgres + pgvector, Jaeger), migrations, `ModelProvider` (Anthropic + scripted fake), run store + event log, agent loop, unit tests.
+2. MCP gateway: agent credentials and scopes, policy engine (enforce + shadow), audit log.
+3. Events: fixture connector + catalog, booking service (tiers, holds, mock confirm, idempotency keys).
+4. Waits: approval requests bound to arguments, park/resume, deadline timer, jobs table with leases and fencing.
+5. Telegram channel with inline Approve/Reject buttons; CLI channel for tests.
+6. OTel traces end to end + per-run cost and token tracking.
+7. README, architecture diagram, demo GIF, CI running the tests.
 
-- Audit log storage beyond a Postgres table?
-- Which Indian event source, and its terms and robots.txt?
-- Which news API, if any, and its terms?
-- Hosting for the deployment (a small VPS vs Fly.io) and a monthly cost cap, including LLM spend.
-- Free-form preferences vs a fixed topic list for the news agent.
+**If time runs short, cut from the bottom:** demo GIF first, then fold Telegram back to CLI-only
+approvals (the wait mechanism is identical).
+
+## 6. Open questions
+
+- Embeddings and rerank provider for January (hosted API vs a local model).
+- Which Indian event source, and its terms and robots.txt.
+- Hosting for the post-January deployment, and a monthly LLM spend cap.
