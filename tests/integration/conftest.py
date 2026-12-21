@@ -41,6 +41,7 @@ async def clean(request):
         return
     p = request.getfixturevalue("pool")
     await p.execute(
-        "TRUNCATE run_events, runs, sessions, channel_identities, users RESTART IDENTITY CASCADE"
+        "TRUNCATE channel_inbox, channel_allowlist, run_events, runs, sessions, "
+        "channel_identities, users RESTART IDENTITY CASCADE"
     )
     yield

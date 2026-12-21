@@ -4,11 +4,15 @@ samva migrate                     apply database migrations
 samva chat [--crash-after N]      chat with the demo agent in the terminal
 samva resume RUN_ID               continue a run (e.g. after a crash)
 samva show RUN_ID                 print a run's event log
+samva telegram                    run the Telegram bot (long polling)
+samva allow TELEGRAM_USER_ID      let a Telegram user talk to the bot
 """
 
 import argparse
 import asyncio
+import contextlib
 import json
+import logging
 import os
 import sys
 from uuid import UUID
@@ -37,7 +41,11 @@ def _print_action(run_id: UUID, action: Action) -> None:
             print(f"{DIM}  · run failed: {reason} {detail}{RESET}")
 
 
-def _build_loop(settings: Settings, store: RunStore) -> AgentLoop:
+def _log_action(run_id: UUID, action: Action) -> None:
+    logging.getLogger("samva.run").info("run %s: %s", run_id, type(action).__name__)
+
+
+def _build_loop(settings: Settings, store: RunStore, observer=_print_action) -> AgentLoop:
     from samva.llm.anthropic import AnthropicProvider
 
     if not settings.anthropic_api_key:
@@ -48,7 +56,7 @@ def _build_loop(settings: Settings, store: RunStore) -> AgentLoop:
         refusal_fallback=settings.refusal_fallback,
         api_key=settings.anthropic_api_key,
     )
-    return AgentLoop(store, provider, {"demo": build_demo_agent()}, observer=_print_action)
+    return AgentLoop(store, provider, {"demo": build_demo_agent()}, observer=observer)
 
 
 async def _print_outcome(store: RunStore, run_id: UUID) -> None:
@@ -142,6 +150,52 @@ async def cmd_migrate(settings: Settings) -> None:
     await pool.close()
 
 
+async def cmd_telegram(settings: Settings) -> None:
+    from samva.channels.telegram import TelegramClient, TelegramError, TelegramPoller
+    from samva.chat import ChatService
+
+    if not settings.telegram_bot_token:
+        sys.exit("TELEGRAM_BOT_TOKEN is not set (put it in .env)")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # its request logs include the token
+
+    pool = await create_pool(settings.database_url)
+    await migrate(pool)
+    store = RunStore(pool)
+    agent = build_demo_agent()
+    chat = ChatService(
+        pool, store, _build_loop(settings, store, _log_action), agent, settings.model
+    )
+    client = TelegramClient(settings.telegram_bot_token)
+    try:
+        me = await client.get_me()
+    except TelegramError as e:
+        sys.exit(f"Telegram rejected the bot token: {e}")
+    allowed = await pool.fetchval(
+        "SELECT count(*) FROM channel_allowlist WHERE channel = 'telegram'"
+    )
+    print(f"Samva is listening as @{me['username']} (t.me/{me['username']}).")
+    print(f"{allowed} Telegram user(s) allowed. Unknown users are told their id; add them with")
+    print("  uv run samva allow <telegram_user_id>\nCtrl-C to stop.\n", flush=True)
+    try:
+        await TelegramPoller(client, chat).run_forever()
+    finally:
+        await client.aclose()
+        await pool.close()
+
+
+async def cmd_allow(settings: Settings, user_id: str, note: str | None) -> None:
+    from samva.chat import allow
+
+    pool = await create_pool(settings.database_url)
+    await migrate(pool)
+    await allow(pool, "telegram", user_id, note)
+    print(f"Telegram user {user_id} can now talk to Samva.")
+    await pool.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="samva")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -150,6 +204,10 @@ def main() -> None:
     chat.add_argument("--crash-after", type=int, help="simulate a crash after N steps of a run")
     sub.add_parser("resume").add_argument("run_id", type=UUID)
     sub.add_parser("show").add_argument("run_id", type=UUID)
+    sub.add_parser("telegram")
+    allow_p = sub.add_parser("allow")
+    allow_p.add_argument("telegram_user_id")
+    allow_p.add_argument("--note", help="who this is, e.g. 'Riya'")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -162,6 +220,11 @@ def main() -> None:
             asyncio.run(cmd_resume(settings, args.run_id))
         case "show":
             asyncio.run(cmd_show(settings, args.run_id))
+        case "telegram":
+            with contextlib.suppress(KeyboardInterrupt):
+                asyncio.run(cmd_telegram(settings))
+        case "allow":
+            asyncio.run(cmd_allow(settings, args.telegram_user_id, args.note))
 
 
 if __name__ == "__main__":
