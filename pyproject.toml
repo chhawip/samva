@@ -34,7 +34,8 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "ASYNC"]
+# PLC0415: imports go at the top of the file, never inside functions.
+select = ["E", "F", "I", "B", "UP", "ASYNC", "PLC0415"]
 
 [dependency-groups]
 dev = [

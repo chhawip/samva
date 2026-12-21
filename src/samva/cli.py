@@ -18,8 +18,11 @@ import sys
 from uuid import UUID
 
 from samva.agents.demo import build_demo_agent
+from samva.channels.telegram import TelegramClient, TelegramError, TelegramPoller
+from samva.chat import ChatService, allow
 from samva.config import Settings, load_settings
 from samva.db import create_pool, migrate
+from samva.llm.anthropic import AnthropicProvider
 from samva.runtime.decide import Action, CallModel, CallTool, Complete, Fail
 from samva.runtime.events import EventType, RunState
 from samva.runtime.loop import AgentLoop, StepOutcome
@@ -46,8 +49,6 @@ def _log_action(run_id: UUID, action: Action) -> None:
 
 
 def _build_loop(settings: Settings, store: RunStore, observer=_print_action) -> AgentLoop:
-    from samva.llm.anthropic import AnthropicProvider
-
     if not settings.anthropic_api_key:
         sys.exit("ANTHROPIC_API_KEY is not set (put it in .env)")
     provider = AnthropicProvider(
@@ -151,9 +152,6 @@ async def cmd_migrate(settings: Settings) -> None:
 
 
 async def cmd_telegram(settings: Settings) -> None:
-    from samva.channels.telegram import TelegramClient, TelegramError, TelegramPoller
-    from samva.chat import ChatService
-
     if not settings.telegram_bot_token:
         sys.exit("TELEGRAM_BOT_TOKEN is not set (put it in .env)")
     logging.basicConfig(
@@ -187,8 +185,6 @@ async def cmd_telegram(settings: Settings) -> None:
 
 
 async def cmd_allow(settings: Settings, user_id: str, note: str | None) -> None:
-    from samva.chat import allow
-
     pool = await create_pool(settings.database_url)
     await migrate(pool)
     await allow(pool, "telegram", user_id, note)
