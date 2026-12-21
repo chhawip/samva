@@ -1,7 +1,10 @@
 # Samva — Architecture
 
 > Status: **plan of record, 18 Dec 2026.** Sections marked *(planned)* are not implemented yet.
-> The README will only claim what is actually built.
+> The README only claims what is actually built.
+>
+> **Built so far:** step 1, the skeleton: durable agent loop over a Postgres event log,
+> optimistic concurrency, crash/resume, Anthropic provider, CLI chat with a demo tool.
 
 ## 1. What Samva is
 
@@ -26,14 +29,16 @@ The product exists to give the platform real work. Skills, in priority order:
 5. **Evals:** a golden dataset, tool-call accuracy, policy-violation checks, LLM-as-judge where sensible, regression tests in CI.
 6. **Observability:** OpenTelemetry traces; cost, latency and token tracking.
 7. **Backend platform:** async Python with FastAPI, Postgres, Docker. Kubernetes basics if time allows.
-8. **LangGraph** *(comparison only)*: one agent re-implemented in LangGraph that calls tools through Samva's gateway and is scored by the same evals.
-9. **Temporal** *(comparison spike only)*: the approval wait and the digest timer as a Temporal workflow, compared with Samva's own waits. First thing cut.
+8. **Frameworks, by understanding rather than use:** Samva builds by hand what LangGraph (agent
+   loop, checkpointing, interrupts) and Temporal (durable execution, signals, timers, task
+   queues) provide. `DESIGN.md` will compare the hand-built parts with what each framework
+   would have given and what it would have taken away. Neither framework is used in the code.
 
 ### Ground rules
 
 - Personal GitHub (`chhawip`), repo-local git identity, no employer code or internal designs.
 - **The core is hand-written:** the run store, agent loop, waits, leases, policy and idempotency.
-  LangGraph and Temporal appear only as side-by-side comparisons, never as core dependencies.
+  LangGraph and Temporal are compared in writing only, never used in the code.
 - Python 3.12+, **uv** for dependencies, **asyncpg with plain SQL** (no ORM), FastAPI,
   the official MCP Python SDK, the OpenTelemetry SDK, pytest.
 - Anthropic Messages API behind a thin `ModelProvider` interface. Default model `claude-opus-5-5`,
@@ -241,12 +246,13 @@ for local development and tests. The web UI and WhatsApp come later.
   **LLM-as-judge** only for grounding and answer quality in news answers. The JSON/Markdown report
   is compared between commits.
 
-### 3.9 Comparisons *(planned, only if time allows)*
+### 3.9 Framework comparison *(planned, written only)*
 
-- **LangGraph adapter:** the events agent rebuilt as a LangGraph graph whose tools call **Samva's
-  MCP gateway**, so policy, approvals and audit still apply. Scored by the same eval suite.
-- **Temporal spike:** the approval wait and digest timer as a Temporal workflow next to Samva's
-  native waits. Written up as a tradeoff note. First to be cut.
+A section of `DESIGN.md` mapping Samva's hand-built parts to their framework equivalents:
+the event log and `next_action` ↔ LangGraph's graph and checkpointer; waits and signals ↔
+LangGraph `interrupt()` and Temporal signals; jobs, leases and timers ↔ Temporal task queues and
+durable timers. For each, what the framework would save and what it would cost (control, replay
+transparency, an extra service to run).
 
 ## 4. Data model (overview)
 
@@ -262,15 +268,17 @@ Detailed schemas live in the milestone design docs.
 
 ## 5. Timeline
 
+Dates are targets, not hard deadlines.
+
 | When | Deliverable | Skills proved |
 |---|---|---|
-| **18–24 Dec** | **Demoable core:** runtime + MCP gateway + events agent end to end on Telegram. Tool call → policy → approval wait → resume → result, with a Jaeger trace. Pushed with a README that matches reality. | 1, 2, 3, 6, 7 |
+| **Before 25 Dec** (target) | **Demoable core:** runtime + MCP gateway + events agent end to end on Telegram. Tool call → policy → approval wait → resume → result, with a Jaeger trace. Pushed with a README that matches reality. | 1, 2, 3, 6, 7 |
 | 25 Dec – 3 Jan | Travel. No work. | — |
-| **4–10 Jan** | News agent with **RAG** (pgvector, hybrid search, rerank, citations), daily digest timer, **evals** (golden set + CI suite). LangGraph adapter only if those are done. | 4, 5, (8) |
-| **11 Jan** | Resume rebuild: Samva Projects section matches the repo. | — |
-| After | Deploy to friends, real event connectors (Ticketmaster + an Indian source), web UI, group plans (N-of-M waits), WhatsApp, Kubernetes basics. Temporal spike if ever. | 7, (9) |
+| **January** | News agent with **RAG** (pgvector, hybrid search, rerank, citations), daily digest timer, **evals** (golden set + CI suite), framework comparison write-up. | 4, 5, 8 |
+| **~11 Jan** | Resume rebuild: Samva Projects section matches the repo. | — |
+| After | Deploy to friends, real event connectors (Ticketmaster + an Indian source), web UI, group plans (N-of-M waits), WhatsApp, Kubernetes basics. | 7 |
 
-### 18–24 Dec build order (what gets cut first is at the bottom)
+### Core build order (what gets cut first is at the bottom)
 
 1. Skeleton: uv, compose (Postgres + pgvector, Jaeger), migrations, `ModelProvider` (Anthropic + scripted fake), run store + event log, agent loop, unit tests.
 2. MCP gateway: agent credentials and scopes, policy engine (enforce + shadow), audit log.

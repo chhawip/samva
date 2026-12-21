@@ -1,0 +1,28 @@
+# Local infrastructure. The Samva processes run on the host with `uv run` for now;
+# they get their own containers once there's a worker and a Telegram process.
+services:
+  postgres:
+    image: pgvector/pgvector:pg17   # Postgres 17 with the pgvector extension (for RAG later)
+    environment:
+      POSTGRES_USER: samva
+      POSTGRES_PASSWORD: samva
+      POSTGRES_DB: samva
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U samva"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  jaeger:
+    image: jaegertracing/jaeger:latest   # trace viewer; used once tracing lands
+    ports:
+      - "16686:16686"   # web UI
+      - "4317:4317"     # OTLP gRPC
+      - "4318:4318"     # OTLP HTTP
+
+volumes:
+  pgdata:
